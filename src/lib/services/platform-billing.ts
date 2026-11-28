@@ -1,5 +1,6 @@
 import { and, eq, inArray, lt, sql } from "drizzle-orm";
 import { central, c } from "@/db/central";
+import type { CentralDb } from "@/db/central";
 import type { Institution } from "@/db/central/schema";
 
 export const BILLING_SUSPEND_REASON = "Fatura da plataforma em atraso";
@@ -12,11 +13,20 @@ function addCycle(d: Date, cycle: "MONTHLY" | "YEARLY"): Date {
   return n;
 }
 
-async function nextInvoiceNumber(): Promise<string> {
-  const [row] = await central().update(c.platformSettings)
-    .set({ invoiceCounter: sql`${c.platformSettings.invoiceCounter} + 1` })
-    .where(eq(c.platformSettings.id, 1)).returning({ n: c.platformSettings.invoiceCounter });
-  return `NC-${new Date().getUTCFullYear()}-${String(row.n).padStart(5, "0")}`;
+export type CentralTx = Parameters<Parameters<CentralDb["transaction"]>[0]>[0];
+
+function nextInvoiceNumber(tx: CentralTx): Promise<string> {
+  // Contador auto-cura (mesma lógica das faturas internas): nunca fica atrás dos
+  // números já emitidos e sobrevive a uma falha da inserção sem queimar números.
+  const ano = new Date().getUTCFullYear();
+  const maior = sql`(SELECT COALESCE(MAX(CAST(split_part(${c.platformInvoices.number}, '-', 3) AS integer)), 0) FROM ${c.platformInvoices} WHERE ${c.platformInvoices.number} LIKE ${`NC-${ano}-%`})`;
+  return tx.update(c.platformSettings)
+    .set({ invoiceCounter: sql`GREATEST(${c.platformSettings.invoiceCounter}, ${maior}) + 1` })
+    .where(eq(c.platformSettings.id, 1)).returning({ n: c.platformSettings.invoiceCounter })
+    .then((rows) => {
+      if (!rows[0]) throw new Error("Definições da plataforma em falta.");
+      return `NC-${ano}-${String(rows[0].n).padStart(5, "0")}`;
+    });
 }
 
 /** Emite a próxima fatura de uma instituição, se estiver na altura e ainda não existir. */
@@ -36,17 +46,22 @@ export async function issueInvoiceIfDue(inst: Institution, now = new Date()): Pr
 
   const amount = inst.billingCycle === "YEARLY" ? plan.priceYearlyCents : plan.priceMonthlyCents;
   const base = start > now ? start : now;
-  // Índice único (institution, periodStart) garante uma fatura por período
-  // mesmo em emissões concorrentes (manual + ciclo diário).
-  const [made] = await central().insert(c.platformInvoices).values({
-    number: await nextInvoiceNumber(),
-    institutionId: inst.id,
-    description: `Plano ${plan.name} — ${inst.billingCycle === "YEARLY" ? "anual" : "mensal"}`,
-    periodStart: start, periodEnd: addCycle(start, inst.billingCycle),
-    amountCents: amount, currency: settings.billingCurrency,
-    dueDate: new Date(base.getTime() + settings.invoiceDueDays * DAY),
-  }).onConflictDoNothing({ target: [c.platformInvoices.institutionId, c.platformInvoices.periodStart] }).returning();
-  return !!made;
+  // Contador + inserção num só momento: o número não fica "queimado" se a
+  // inserção falhar. O DO NOTHING sem alvo é deliberado: a base central pode
+  // estar com o índice parcial (status <> VOID) ou sem ele, e a inferência
+  // ON CONFLICT (institution_id, period_start) não casa com um índice parcial —
+  // era o 42P10 silencioso que parava a emissão manual e o ciclo diário.
+  return central().transaction(async (tx) => {
+    const [made] = await tx.insert(c.platformInvoices).values({
+      number: await nextInvoiceNumber(tx),
+      institutionId: inst.id,
+      description: `Plano ${plan.name} — ${inst.billingCycle === "YEARLY" ? "anual" : "mensal"}`,
+      periodStart: start, periodEnd: addCycle(start, inst.billingCycle),
+      amountCents: amount, currency: settings.billingCurrency,
+      dueDate: new Date(base.getTime() + settings.invoiceDueDays * DAY),
+    }).onConflictDoNothing().returning();
+    return !!made;
+  });
 }
 
 /** Ciclo diário: emite faturas, marca atrasos (PAST_DUE) e suspende após o período de tolerância. */

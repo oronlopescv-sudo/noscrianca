@@ -98,8 +98,10 @@ export function ActionForm({ action, children, className, hidden, onDone, resetO
     if (state.message) toast(state.message);
     onDone?.(state);
     if (state.redirect) {
+      // Sem refresh da rota atual: em páginas de token (convite/redefinição) o
+      // re-render da própria URL mostra "link já utilizado" e perdia a corrida
+      // contra o push, deixando o utilizador preso num falso erro.
       router.push(state.redirect);
-      router.refresh();
       return;
     }
     if (typeof state.data?.url === "string") {
